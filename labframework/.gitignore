@@ -1,5 +1,10 @@
-__pycache__
-/Temp/*
-/Logs/*
-/Cases/*
-
+__pycache__/
+*.pyc
+.idea/
+.venv/
+Cases/*
+Logs/*
+Temp/*
+!Cases/.gitkeep
+!Logs/.gitkeep
+!Temp/.gitkeep
