@@ -703,6 +703,11 @@ class _AbstractLocalDatabaseClass(_AbstractDatabaseClass):
         cases = itemsList[0]
         case = itemsList[1]
 
+        caseDir = os.path.dirname(self._dbPath)
+        if not os.path.isabs(caseDir):
+            caseDir = os.path.join(self._cwd, caseDir)
+        os.makedirs(caseDir, exist_ok=True)
+
         # Проверяем последовательно каталоги
         if cases.find(':\\') == -1:
             cwdCases = os.path.join(self._cwd,cases)
