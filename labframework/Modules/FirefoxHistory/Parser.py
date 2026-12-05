@@ -30,4 +30,4 @@ class Parser:
             wr.SetInfo(info); wr.WriteMeta()
             await wr.CloseOutput()
         return {self.__p['MODULENAME']: wr.GetDBName()}
-
+        
