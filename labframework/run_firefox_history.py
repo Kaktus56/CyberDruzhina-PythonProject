@@ -2,15 +2,73 @@
 """Снять копию истории локального Firefox и запустить FirefoxHistory в labframework."""
 
 import argparse
+import configparser
 import json
 import os
 import sqlite3
 import subprocess
 import sys
+from collections.abc import Iterator
 from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from uuid import uuid4
+
+
+def profile_candidates(root: Path) -> Iterator[tuple[Path, int]]:
+    """Вернуть каталоги профилей с приоритетом настроек Firefox."""
+    settings = configparser.ConfigParser(interpolation=None)
+    try:
+        settings.read(root / 'profiles.ini', encoding='utf-8-sig')
+    except (configparser.Error, UnicodeError) as error:
+        print(f'Не удалось разобрать {root / "profiles.ini"}: {error}', file=sys.stderr)
+        settings.clear()
+
+    for name in settings.sections():
+        section = settings[name]
+        if name.startswith('Install'):
+            if path := section.get('Default'):
+                yield root / path, 2
+        elif name.startswith('Profile'):
+            if path := section.get('Path'):
+                yield root / path, int(section.get('Default') == '1')
+
+    for places in root.glob('*/places.sqlite'):
+        yield places.parent, 0
+
+
+def find_places(profile: Path | None) -> Path:
+    if profile is not None:
+        places = profile.expanduser().resolve() / 'places.sqlite'
+        if places.is_file():
+            return places
+        raise FileNotFoundError(f'В выбранном профиле нет базы: {places}')
+
+    home = Path.home()
+    config = Path(os.environ.get('XDG_CONFIG_HOME') or home / '.config')
+    roots = (
+        home / '.mozilla/firefox',
+        config / 'mozilla/firefox',
+        home / '.var/app/org.mozilla.firefox/.mozilla/firefox',
+        home / 'snap/firefox/common/.mozilla/firefox',
+    )
+    candidates = []
+    for root in roots:
+        for directory, priority in profile_candidates(root):
+            places = directory.resolve() / 'places.sqlite'
+            if not places.is_file():
+                continue
+            modified = places.stat().st_mtime_ns
+            wal = places.with_name('places.sqlite-wal')
+            try:
+                modified = max(modified, wal.stat().st_mtime_ns)
+            except FileNotFoundError:
+                pass
+            candidates.append((priority, modified, places))
+
+    if not candidates:
+        raise FileNotFoundError('Профиль Firefox с places.sqlite не найден. Укажи каталог через --profile.')
+    return max(candidates)[2]
 
 
 def backup_database(source: sqlite3.Connection, snapshot: Path) -> None:
@@ -29,7 +87,7 @@ def make_snapshot(places: Path, snapshot: Path) -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--profile', type=Path, required=True, help='Каталог профиля Firefox для ручного выбора')
+    parser.add_argument('--profile', type=Path, help='Каталог профиля Firefox для ручного выбора')
     args = parser.parse_args()
 
     project = Path(__file__).resolve().parent
@@ -39,9 +97,7 @@ def main() -> int:
 
     os.umask(0o077)
     try:
-        places = args.profile.expanduser().resolve() / 'places.sqlite'
-        if not places.is_file():
-            raise FileNotFoundError(f'В выбранном профиле нет базы: {places}')
+        places = find_places(args.profile)
         print(f'Профиль Firefox: {places.parent}', flush=True)
         settings = json.loads((project / 'Settings.json').read_text(encoding='utf-8-sig'))
         cases = project / settings['CaseFolder']
