@@ -5,9 +5,11 @@ import argparse
 import configparser
 import json
 import os
+import shutil
 import sqlite3
 import subprocess
 import sys
+import time
 from collections.abc import Iterator
 from contextlib import closing
 from pathlib import Path
@@ -71,6 +73,17 @@ def find_places(profile: Path | None) -> Path:
     return max(candidates)[2]
 
 
+def file_state(files):
+    state = {}
+    for path in files:
+        try:
+            st = path.stat()
+        except FileNotFoundError:
+            continue
+        state[path] = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+    return state
+
+
 def backup_database(source: sqlite3.Connection, snapshot: Path) -> None:
     # Фиксируем транзакцию чтения, чтобы одновременные записи не перезапускали копирование.
     source.execute('BEGIN')
@@ -81,8 +94,35 @@ def backup_database(source: sqlite3.Connection, snapshot: Path) -> None:
 
 def make_snapshot(places: Path, snapshot: Path) -> None:
     snapshot.parent.mkdir(exist_ok=True)
-    with closing(sqlite3.connect(f'{places.as_uri()}?mode=ro', uri=True, timeout=1)) as source:
-        backup_database(source, snapshot)
+    try:
+        with closing(sqlite3.connect(f'{places.as_uri()}?mode=ro', uri=True, timeout=1)) as source:
+            backup_database(source, snapshot)
+        return
+    except sqlite3.OperationalError as error:
+        if (error.sqlite_errorcode & 255) not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+            raise
+
+    print('Профиль занят. Создаю временную копию базы и журналов.', flush=True)
+    files = [places, places.with_name('places.sqlite-wal'), places.with_name('places.sqlite-journal')]
+    for attempt in range(3):
+        with TemporaryDirectory(prefix='firefox-locked-') as tmp:
+            before = file_state(files)
+            if places not in before:
+                raise FileNotFoundError(f'Исходная база исчезла: {places}')
+            try:
+                for path in before:
+                    shutil.copyfile(path, Path(tmp) / path.name)
+            except FileNotFoundError:
+                pass  # Журнал мог исчезнуть во время checkpoint.
+            else:
+                if file_state(files) == before:
+                    # SQLite восстанавливает журналы и строит SHM только у временной копии.
+                    with closing(sqlite3.connect(Path(tmp) / places.name)) as source:
+                        backup_database(source, snapshot)
+                    return
+        if attempt < 2:
+            time.sleep(0.25)
+    raise RuntimeError('База менялась при копировании. Закрой Firefox и запусти команду ещё раз.')
 
 
 def main() -> int:
