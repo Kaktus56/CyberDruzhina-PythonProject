@@ -107,3 +107,30 @@ class FirefoxHistoryTest(unittest.TestCase):
         outputs, _, log = self.run_framework()
         self.assertEqual(outputs, [])
         self.assertIn('WARNING', log)
+
+    def test_launcher_reads_exclusively_locked_wal(self):
+        for name in ('Common', 'Interfaces'):
+            shutil.copytree(FRAMEWORK / name, self.case / name, ignore=shutil.ignore_patterns('__pycache__'))
+        for name in ('Run.py', 'run_firefox_history.py'):
+            shutil.copyfile(FRAMEWORK / name, self.case / name)
+        unrelated = self.case / 'Modules' / 'Unrelated'
+        unrelated.mkdir()
+        (unrelated / 'Parser.py').write_text("raise AssertionError('unexpected module')")
+
+        with closing(sqlite3.connect(self.source / 'places.sqlite')) as writer:
+            writer.execute('PRAGMA locking_mode=EXCLUSIVE')
+            writer.execute('PRAGMA journal_mode=WAL')
+            writer.executescript(SCHEMA)
+            writer.execute('PRAGMA wal_checkpoint(TRUNCATE)')
+            writer.execute("INSERT INTO moz_places VALUES (1, 'https://test.invalid/', 'Test', 1)")
+            writer.execute('INSERT INTO moz_historyvisits VALUES (1, 0, 1, 1700000000000042, 1)')
+            writer.commit()
+            writer.execute('INSERT INTO moz_historyvisits VALUES (2, 1, 1, 1700000000000050, 9)')
+            proc = subprocess.run(
+                [sys.executable, str(self.case / 'run_firefox_history.py'), '--profile', str(self.source)],
+                cwd=self.case, capture_output=True, timeout=15,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+        output, = (self.case / 'Cases').glob('*/FirefoxHistory_history-*.sqlite')
+        with closing(sqlite3.connect(output)) as db:
+            self.assertEqual(db.execute('SELECT VisitId FROM Data').fetchall(), [(1,)])
