@@ -1,33 +1,154 @@
-# -*- coding: utf-8 -*-
-"""
-Модуль обработки Firefox History
+"""Извлечение посещений Firefox из копий баз Places."""
 
-"""
+import shutil
+import sqlite3
+from contextlib import closing
+from datetime import timedelta, timezone
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
-import os
 from Common.FirefoxRoutines import FirefoxBaseParser
-        
-#----------------------------------------------------------------------
-class Parser:
-    def __init__(self, parameters: dict):
-        self.__p = parameters
-        self.__recordFields = {'DataSource': 'TEXT'}  # TODO: схема после утверждения
 
-    async def Start(self) -> Dict:
-        wr = self.__p['OUTPUTWRITER']
-        if not self.__p['DBCONNECTION'].IsConnected():
-            return {}
-        fields = {'DataSource': ('Источник данных', 230, 'string', 'Путь к файлу')}
-        info = {'Name': self.__p['MODULENAME'], 'Help': 'TODO',
-                'Timestamp': self.__p['CASENAME'], 'Vendor': 'LabFramework'}
-        wr.SetFields(fields, self.__recordFields)
-        wr.CreateDatabaseTables()
+
+# Тип SQLite, заголовок, ширина, тип в Headers, описание.
+FIELDS = {
+    'DateTime_UTC': ('TEXT', 'Время UTC', 210, 'datetime', 'Время посещения в UTC'),
+    'Timestamp_UTC': ('INTEGER', 'Метка PRTime', 155, 'integer', 'Микросекунды с 1970-01-01 UTC'),
+    'DateTime_Local': ('TEXT', 'Местное время', 220, 'datetime', 'Время посещения при UTC+05:00'),
+    'TimeZoneOffset': ('INTEGER', 'Смещение', 90, 'integer', 'Смещение от UTC в минутах'),
+    'Profile': ('TEXT', 'Профиль', 160, 'string', 'Каталог профиля относительно источника'),
+    'VisitId': ('INTEGER', 'ID посещения', 105, 'integer', 'Идентификатор в moz_historyvisits'),
+    'PlaceId': ('INTEGER', 'ID страницы', 100, 'integer', 'Идентификатор страницы в moz_places'),
+    'URL': ('TEXT', 'URL', 310, 'string', 'Адрес посещённой страницы'),
+    'Title': ('TEXT', 'Заголовок', 240, 'string', 'Заголовок страницы, записанный в moz_places'),
+    'VisitType': ('INTEGER', 'Код перехода', 105, 'integer', 'Исходный код Firefox'),
+    'Transition': ('TEXT', 'Тип перехода', 160, 'string', 'Обозначение типа перехода'),
+    'FromVisitId': ('INTEGER', 'ID исходного посещения', 130, 'integer', 'Исходное значение from_visit'),
+    'ReferrerURL': ('TEXT', 'Исходный URL', 310, 'string', 'URL посещения, на которое указывает from_visit'),
+    'VisitCount': ('INTEGER', 'Счётчик страницы', 120, 'integer', 'Значение visit_count из moz_places'),
+    'DataSource': ('TEXT', 'Источник данных', 230, 'string', 'Путь к places.sqlite относительно источника'),
+}
+
+TRANSITIONS = {
+    1: 'LINK',
+    2: 'TYPED',
+    3: 'BOOKMARK',
+    4: 'EMBED',
+    5: 'REDIRECT_PERMANENT',
+    6: 'REDIRECT_TEMPORARY',
+    7: 'DOWNLOAD',
+    8: 'FRAMED_LINK',
+    9: 'RELOAD',
+}
+LOCAL_OFFSET = 300
+LOCAL_ZONE = timezone(timedelta(minutes=LOCAL_OFFSET))
+
+VISITS_QUERY = '''
+    SELECT v.id, v.place_id, v.visit_date, v.visit_type, v.from_visit,
+           p.url, p.title, p.visit_count, origin.url
+    FROM moz_historyvisits AS v
+    LEFT JOIN moz_places AS p ON p.id = v.place_id
+    LEFT JOIN moz_historyvisits AS previous ON previous.id = v.from_visit AND v.from_visit <> 0
+    LEFT JOIN moz_places AS origin ON origin.id = previous.place_id
+    ORDER BY v.visit_date, v.id
+'''
+
+
+class Parser(FirefoxBaseParser):
+    def __init__(self, parameters: dict):
+        super().__init__(parameters, {name: field[0] for name, field in FIELDS.items()})
+
+    def _format_times(self, timestamp):
+        visit_time = self.prtime_to_datetime(timestamp) if isinstance(timestamp, int) else None
+        if visit_time is None:
+            return None, None, None
+        utc = visit_time.isoformat(sep=' ', timespec='microseconds')
         try:
-            await wr.WriteRecord(('stub',))  # TODO: заменить парсингом
+            local = visit_time.astimezone(LOCAL_ZONE).isoformat(sep=' ', timespec='microseconds')
+        except OverflowError:
+            return utc, None, None
+        return utc, local, LOCAL_OFFSET
+
+    async def _write_profile(self, places: Path, source: Path) -> int:
+        count = 0
+        with TemporaryDirectory(prefix='firefox-places-') as temp:
+            copy = Path(temp) / places.name
+            shutil.copyfile(places, copy)
+            wal = places.with_name(f'{places.name}-wal')
+            if wal.is_file():
+                shutil.copyfile(wal, copy.with_name(wal.name))
+            # SQLite построит SHM для временной копии, если он потребуется для WAL.
+            with closing(sqlite3.connect(f'{copy.as_uri()}?mode=ro', uri=True)) as reader:
+                reader.execute('PRAGMA trusted_schema = OFF')
+                visits = reader.execute(VISITS_QUERY)
+                for visit in visits:
+                    visit_id, place_id, timestamp, visit_type, from_id, url, title, total, referrer = visit
+                    utc, local, offset = self._format_times(timestamp)
+                    transition = TRANSITIONS.get(visit_type, 'UNKNOWN') if visit_type is not None else None
+                    await self._wr.WriteRecord((
+                        utc, timestamp, local, offset, source.parent.as_posix(),
+                        visit_id, place_id, url, title, visit_type, transition,
+                        from_id, referrer, total, source.as_posix(),
+                    ))
+                    count += 1
+        return count
+
+    def _save_case(self) -> None:
+        # Публикуем готовую RAM-БД целиком. Сохранение ядра разбирает только Windows-пути.
+        destination = Path(self._db.GetDatabasePath())
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        with TemporaryDirectory(dir=destination.parent, prefix='.firefox-history-') as temp:
+            snapshot = Path(temp) / destination.name
+            self._wr.CommitRecords()
+            self._db.Exec('VACUUM INTO ?', (str(snapshot),))
+            snapshot.replace(destination)
+
+    async def Start(self) -> dict[str, str] | None:
+        try:
+            if not self._db.IsConnected():
+                self._error('Не удалось открыть базу результатов.')
+                return None
+
+            self._wr.SetFields({name: field[1:] for name, field in FIELDS.items()}, self._recordFields)
+            self._wr.CreateDatabaseTables()
+            profiles = 0
+            total = 0
+            for _, directory in self.iter_profiles():
+                places = Path(directory) / 'places.sqlite'
+                if not places.is_file():
+                    continue
+                source = places.relative_to(self._storage)
+
+                self._db.Exec('SAVEPOINT firefox_profile')
+                try:
+                    count = await self._write_profile(places, source)
+                except (OSError, sqlite3.Error) as error:
+                    self._db.Exec('ROLLBACK TO firefox_profile')
+                    self._warn(f'{source.as_posix()} пропущен. Ошибка чтения базы: {error}')
+                else:
+                    profiles += 1
+                    total += count
+                    self._info(f'{source.as_posix()} — посещений: {count}.')
+                finally:
+                    self._db.Exec('RELEASE firefox_profile')
+
+            if not profiles:
+                self._warn('В источнике нет читаемой places.sqlite со схемой истории Firefox.')
+                return None
+
+            self._wr.SetInfo({
+                'Name': self._moduleName,
+                'Help': 'История Firefox из moz_historyvisits и moz_places. Timestamp_UTC хранит PRTime.',
+                'Timestamp': self._p['CASENAME'],
+                'Vendor': 'LabFramework',
+            })
+            self._wr.WriteMeta()
+            await self._wr.CreateDatabaseIndexes(self._moduleName)
+            self._save_case()
+            self._info(f'Обработано профилей: {profiles}. Записано посещений: {total}.')
+            return {self._moduleName: self._wr.GetDBName()}
+        except (OSError, sqlite3.Error) as error:
+            self._error(f'Не удалось сформировать базу результатов: {error}')
+            return None
         finally:
-            wr.RemoveTempTables()
-            await wr.CreateDatabaseIndexes(self.__p['MODULENAME'])
-            wr.SetInfo(info); wr.WriteMeta()
-            await wr.CloseOutput()
-        return {self.__p['MODULENAME']: wr.GetDBName()}
-        
+            self._db.CloseConnection()
