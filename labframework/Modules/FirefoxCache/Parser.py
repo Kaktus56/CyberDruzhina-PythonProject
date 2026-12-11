@@ -5,8 +5,10 @@
 """
 
 import os
+import struct
+from typing import Dict, Optional
 from Common.FirefoxRoutines import FirefoxBaseParser
-        
+
 #----------------------------------------------------------------------
 class Parser:
     def __init__(self, parameters: dict):
