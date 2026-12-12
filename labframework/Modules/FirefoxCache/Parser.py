@@ -78,23 +78,53 @@ class FirefoxCacheParser(FirefoxBaseParser):
 class Parser:
     def __init__(self, parameters: dict):
         self.__p = parameters
-        self.__recordFields = {'DataSource': 'TEXT'}  # TODO: схема после утверждения
+        self.__recordFields = {
+            "DataSource": "TEXT",
+            "Profile": "TEXT",
+            "EntryHash": "TEXT",
+            "Url": "TEXT",
+            "Key": "TEXT",
+            "BodySize": "INTEGER",
+            "FetchCount": "INTEGER",
+            "LastFetched_UTC": "TEXT",
+            "LastFetched_Local": "TEXT",
+            "LastModified_UTC": "TEXT",
+            "Expiration_UTC": "TEXT",
+        }
 
     async def Start(self) -> Dict:
         wr = self.__p['OUTPUTWRITER']
         if not self.__p['DBCONNECTION'].IsConnected():
             return {}
-        fields = {'DataSource': ('Источник данных', 230, 'string', 'Путь к файлу')}
-        info = {'Name': self.__p['MODULENAME'], 'Help': 'TODO',
-                'Timestamp': self.__p['CASENAME'], 'Vendor': 'LabFramework'}
+        fields = {
+            "DataSource": ("Источник данных", 240, "string", "Путь к файлу записи кэша"),
+            "Profile": ("Профиль", 120, "string", "Имя профиля Firefox"),
+            "EntryHash": ("SHA-1 хэш", 90, "string", "Имя файла в cache2/entries"),
+            "Url": ("URL", 320, "string", "Извлечённый URL записи"),
+            "Key": ("Ключ кэша", 320, "string", "Полный ключ из метаданных cache2"),
+            "BodySize": ("Размер тела", 80, "integer", "Размер кэшированного тела (байт)"),
+            "FetchCount": ("Обращений", 80, "integer", "Счётчик обращений (FetchCount)"),
+            "LastFetched_UTC": ("Доступ (UTC)", 140, "string", "Время последнего доступа (UTC)"),
+            "LastFetched_Local": ("Доступ (Local)", 140, "string", "Время последнего доступа (Local)"),
+            "LastModified_UTC": ("Изменён (UTC)", 140, "string", "Время модификации (UTC)"),
+            "Expiration_UTC": ("Истекает (UTC)", 140, "string", "Время истечения срока (UTC)"),
+        }
+        info = {
+            "Name": self.__p["MODULENAME"],
+            "Help": "Парсер кэша Firefox (cache2)",
+            "Timestamp": self.__p["CASENAME"],
+            "Vendor": "LabFramework",
+        }
         wr.SetFields(fields, self.__recordFields)
         wr.CreateDatabaseTables()
         try:
-            await wr.WriteRecord(('stub',))  # TODO: заменить парсингом
+            inner = FirefoxCacheParser(self.__p, self.__recordFields)
+            await inner.Start()
         finally:
             wr.RemoveTempTables()
-            await wr.CreateDatabaseIndexes(self.__p['MODULENAME'])
-            wr.SetInfo(info); wr.WriteMeta()
+            await wr.CreateDatabaseIndexes(self.__p["MODULENAME"])
+            wr.SetInfo(info)
+            wr.WriteMeta()
             await wr.CloseOutput()
         return {self.__p['MODULENAME']: wr.GetDBName()}
 
