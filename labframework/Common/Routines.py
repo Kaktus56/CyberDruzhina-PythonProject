@@ -4,7 +4,7 @@
 
 """
 
-import os,io,re,regipy,shutil
+import os,io,re,regipy,shutil,sys
 import sqlite3
 from enum import IntEnum
 from construct import core
@@ -21,6 +21,41 @@ COCOA_AT_UNIXEPOCH:int = 978307200
 
 HUNDREDS_OF_NANOSECONDS:int = 10000000
 NANOSECONDS_DELIMITER:float = 1000000000.
+
+
+#----------------------------------------------------------------
+def DetectDeviceOS(checkPath:Optional[str]=None) -> str:
+    """
+    Определяет операционную систему устройства (или каталога, если передан checkPath).
+    Проверяет sys.platform / os.name и наличие системного каталога Windows (System32 / win32).
+
+    Args:
+        checkPath (Optional[str]): необязательный путь к корневому каталогу для проверки.
+
+    Returns:
+        str: 'Windows', 'Linux' или значение sys.platform.
+    """
+    if checkPath:
+        for marker in ('Windows/System32', 'Windows\\System32', 'System32', 'win32'):
+            if os.path.isdir(os.path.join(checkPath, marker)):
+                return 'Windows'
+        if (
+            os.path.isdir(os.path.join(checkPath, 'etc'))
+            or os.path.isdir(os.path.join(checkPath, '.mozilla'))
+        ):
+            return 'Linux'
+
+    winDir = os.environ.get('WINDIR') or os.environ.get('SystemRoot') or r'C:\Windows'
+    hasWinFolder = (
+        os.path.isdir(os.path.join(winDir, 'System32'))
+        or os.path.isdir(os.path.join(winDir, 'win32'))
+    )
+    if sys.platform == 'win32' or os.name == 'nt' or hasWinFolder:
+        return 'Windows'
+    if sys.platform.startswith('linux'):
+        return 'Linux'
+    return sys.platform
+
 
 #----------------------------------------------------------------
 class _AbstractRegistryFileHandler:
@@ -92,7 +127,7 @@ class RegistryFileHandler(_AbstractRegistryFileHandler):
 
             1) Если путь к файлу улья реестра в хранилище доступен, то копируется во временный каталог.
             2) Затем файл передаётся на вход библиотеке regipy для получения обработчика улья реестра (_regHandle). 
-                При возникновении ошибок, таких как FileNotFoundError, PermissionError или BaseException, значение _regHandle устанавливается в None.
+                При возникнии ошибок, таких как FileNotFoundError, PermissionError или BaseException, значение _regHandle устанавливается в None.
             3) После получения обработчика улья реестра и завершения обработки данных, копия файла реестра удаляется для освобождения места на диске.
         
 
@@ -101,7 +136,8 @@ class RegistryFileHandler(_AbstractRegistryFileHandler):
         """        
         if self._storageRegFileFullPath is not None:
             # Сделать копию во временный каталог
-            regFileName:str = self._storageRegFileFullPath.rsplit('\\',1)[1]
+            normalizedPath:str = self._storageRegFileFullPath.replace('\\', os.sep).replace('/', os.sep)
+            regFileName:str = os.path.basename(normalizedPath)
             self._regFileFullPath = os.path.join(self._tempFolder,regFileName)
             shutil.copy(self._storageRegFileFullPath,self._regFileFullPath)
             
@@ -570,7 +606,7 @@ class _AbstractDatabaseClass:
     def Commit(self) -> None:
         pass
     
-    @abstractmethod    
+    @abstractmethod
     def CloseConnection(self) -> None:
         pass
     
@@ -698,32 +734,17 @@ class _AbstractLocalDatabaseClass(_AbstractDatabaseClass):
         """
         Метод проверки наличия необходимых каталогов для сохранения БД обработки результатов.
         """        
-        
-        itemsList = self._dbPath.rsplit('\\',2)
-        cases = itemsList[0]
-        case = itemsList[1]
+        if not self._dbPath:
+            return
 
-        caseDir = os.path.dirname(self._dbPath)
+        normalizedPath = self._dbPath.replace('\\', os.sep).replace('/', os.sep)
+        caseDir = os.path.dirname(normalizedPath)
+        if not caseDir:
+            return
+
         if not os.path.isabs(caseDir):
             caseDir = os.path.join(self._cwd, caseDir)
         os.makedirs(caseDir, exist_ok=True)
-
-        # Проверяем последовательно каталоги
-        if cases.find(':\\') == -1:
-            cwdCases = os.path.join(self._cwd,cases)
-            if not os.path.exists(cwdCases):                    
-                os.mkdir(cwdCases)
-            cwdCasesCase = os.path.join(cwdCases,case)
-            if not os.path.exists(cwdCasesCase):                    
-                os.mkdir(cwdCasesCase)
-            
-        else:
-            cwdCases = cases
-            if not os.path.exists(cwdCases):                    
-                os.mkdir(cwdCases)
-            cwdCasesCase = os.path.join(cwdCases,case)
-            if not os.path.exists(cwdCasesCase):                    
-                os.mkdir(cwdCasesCase)
 
 #----------------------------------------------------------------
 # Интерфейс для работы с имеющимися SQLite
@@ -976,4 +997,3 @@ class SQLiteDatabaseInterface(SQLiteDatabaseInterfaceReader):
             fileDBConnection = sqlite3.connect(self._dbPath)
             self._connection.backup(fileDBConnection)
             fileDBConnection.close()
- 
