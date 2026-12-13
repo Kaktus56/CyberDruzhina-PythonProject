@@ -3,10 +3,12 @@
 Модуль основного интерфейса
 
 """
+import argparse
 import os
 from typing import Any,AnyStr,Dict
 from datetime import datetime
-import argparse
+from pathlib import Path
+from uuid import uuid4
 
 from Common.Routines import FileContentReader
 from Interfaces.LogInterface import LogInterface
@@ -25,6 +27,7 @@ class Interface:
         self.__appStartDateTime:str = str(datetime.now()).split('.')[0].replace(':','_')
         
         # Интерфейс журналирования сообщений ПО
+        os.makedirs('Logs', exist_ok=True)
         self.__log:LogInterface = LogInterface(self.__appStartDateTime)
         
         # Интерфейс инициализации настроек
@@ -38,19 +41,10 @@ class Interface:
         self.__caseFolder:str = self.__settingsInterface.GetSettingValueByName('CaseFolder')
         self.__tempFolder:str = self.__settingsInterface.GetSettingValueByName('TemporaryFilesFolder')
         
-        # Параметры запуска
-        self.__dataSourceFullPath:str = None
-        self.__outputFileName:str = None
-        
-        
         # Сформировать словарь интерфейсов приложения        
         self.interfaces:dict = {'LOGGER':self.__log}
         
         self._solver:Solver = None
-        
-        # Предварительная подготовка к запуску
-        self.__ClearTempFolder()
-        self.__CheckCaseFolder()
         
     @property
     def GetAppStartDateTime(self) -> AnyStr:
@@ -107,41 +101,47 @@ class Interface:
         Метод проверки наличия и создания каталога с результатами
         """
         if not os.path.exists(self.__caseFolder):
-            os.mkdir(self.__caseFolder)
+            os.makedirs(self.__caseFolder, exist_ok=True)
             message = f'Каталог кейсов воссоздан: {self.__caseFolder}'
             self.__log.Info('Interface',message)
         
     
-    async def Run(self) -> None: 
-        """
-        Асинхронный метод обрабатывает параметры командной строки, 
-        инициализирует основной модуль-загрузчик логики обработки данных (Solver)
-        """        
-        # Инициализировать обработку параметров командной строки
-        cliParamsParser = argparse.ArgumentParser(description='CFIR Laboratories Framework')
-        cliParamsParser.add_argument('--source_folder',type=str,default='Source',help='Полный путь до каталога с исходными данными для анализа')
-        cliParamsParser.add_argument('--output_name',type=str,default='result.sqlite',help='Имя файла с результатами')
-        cliParamsParser.add_help
-        
-        parameters = cliParamsParser.parse_args()
-        
-        # Выход, если параметры не заданы
-        if parameters.source_folder is None or parameters.output_name is None:
-            cliParamsParser.print_help()
-            return 
-        
-        # Инициализция параметров из командной строки
-        self.__dataSourceFullPath = parameters.source_folder
-        self.__outputFileName = parameters.output_name
-        
-        # Инцициализация модуля-загрузчика логики обработки данных
-        self._solver = Solver(
-            self.GetSettings,
-            self.__appStartDateTime,
-            self.interfaces,
-            self.__dataSourceFullPath,
-            self.__outputFileName
-        )
-                            
-        # Запуск модуля-загрузчика логики обработки данных                     
-        await self._solver.Start()
+    async def Run(self) -> int:
+        """Обработать подготовленный источник или выбранный профиль Firefox."""
+        cli = argparse.ArgumentParser(description='CFIR Laboratories Framework')
+        cli.add_argument('--module', help='Запустить один модуль из Modules, например FirefoxHistory')
+        inputs = cli.add_mutually_exclusive_group()
+        inputs.add_argument('--source_folder', help='Каталог выгрузки (обычно Source)')
+        inputs.add_argument('--profile', type=Path, help='Папка профиля Firefox для анализа истории')
+        cli.add_argument('--output_name', help='Имя файла результата без префикса модуля')
+        args = cli.parse_args()
+        if args.module is None and args.source_folder is None and args.profile is None:
+            args.module = self.GetSettings.get('DefaultModule')
+        if args.profile is not None:
+            if args.module not in (None, 'FirefoxHistory'):
+                cli.error('--profile поддерживается только для FirefoxHistory')
+            args.module = 'FirefoxHistory'
+
+        source = args.source_folder if args.source_folder is not None else 'Source'
+        output = args.output_name or 'result.sqlite'
+        if args.module == 'FirefoxHistory':
+            # Для истории используются отдельные временные каталоги на каждый запуск.
+            if args.source_folder is not None and not os.path.isdir(args.source_folder):
+                cli.error(f'Укажите существующий каталог выгрузки: {args.source_folder}')
+            if args.source_folder is None:
+                from Common.FirefoxRoutines import find_places
+                try:
+                    places = find_places(args.profile)
+                except OSError as error:
+                    cli.error(str(error))
+                print(f'Профиль Firefox: {places.parent}', flush=True)
+                source = str(places)
+                output = args.output_name or f'history-{uuid4().hex[:12]}.sqlite'
+        else:
+            self.__ClearTempFolder()
+        self.__CheckCaseFolder()
+        self._solver = Solver(self.GetSettings, self.__appStartDateTime, self.interfaces, source, output)
+        result = await self._solver.Start(only_module=args.module)
+        if args.module and not result:
+            cli.exit(1, f'{args.module}: нет результата. Проверьте модуль, источник и журнал в Logs/.\n')
+        return 0
