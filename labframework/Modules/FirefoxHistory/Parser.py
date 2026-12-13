@@ -1,13 +1,12 @@
 """Извлечение посещений Firefox из копий баз Places."""
 
-import shutil
 import sqlite3
-from contextlib import closing
+import sys
 from datetime import timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from Common.FirefoxRoutines import FirefoxBaseParser
+from Common.FirefoxRoutines import FirefoxBaseParser, open_firefox_sqlite
 
 
 # Тип SQLite, заголовок, ширина, тип в Headers, описание.
@@ -69,38 +68,41 @@ class Parser(FirefoxBaseParser):
             return utc, None, None
         return utc, local, LOCAL_OFFSET
 
-    async def _write_profile(self, places: Path, source: Path) -> int:
+    def _history_sources(self):
+        storage = Path(self._storage)
+        if storage.is_file() and storage.name == 'places.sqlite':
+            yield storage, Path(storage.parent.name) / storage.name, True
+            return
+        for _, directory in self.iter_profiles():
+            places = Path(directory) / 'places.sqlite'
+            if places.is_file():
+                yield places, places.relative_to(storage), False
+
+    async def _write_profile(self, places: Path, source: Path, live: bool) -> int:
         count = 0
-        with TemporaryDirectory(prefix='firefox-places-') as temp:
-            copy = Path(temp) / places.name
-            shutil.copyfile(places, copy)
-            wal = places.with_name(f'{places.name}-wal')
-            if wal.is_file():
-                shutil.copyfile(wal, copy.with_name(wal.name))
-            # SQLite построит SHM для временной копии, если он потребуется для WAL.
-            with closing(sqlite3.connect(f'{copy.as_uri()}?mode=ro', uri=True)) as reader:
-                reader.execute('PRAGMA trusted_schema = OFF')
-                visits = reader.execute(VISITS_QUERY)
-                for visit in visits:
-                    visit_id, place_id, timestamp, visit_type, from_id, url, title, total, referrer = visit
-                    utc, local, offset = self._format_times(timestamp)
-                    transition = TRANSITIONS.get(visit_type, 'UNKNOWN') if visit_type is not None else None
-                    await self._wr.WriteRecord((
-                        utc, timestamp, local, offset, source.parent.as_posix(),
-                        visit_id, place_id, url, title, visit_type, transition,
-                        from_id, referrer, total, source.as_posix(),
-                    ))
-                    count += 1
+        with open_firefox_sqlite(places, live=live) as reader:
+            visits = reader.execute(VISITS_QUERY)
+            for visit in visits:
+                visit_id, place_id, timestamp, visit_type, from_id, url, title, total, referrer = visit
+                utc, local, offset = self._format_times(timestamp)
+                transition = TRANSITIONS.get(visit_type, 'UNKNOWN') if visit_type is not None else None
+                await self._wr.WriteRecord((
+                    utc, timestamp, local, offset, source.parent.as_posix(),
+                    visit_id, place_id, url, title, visit_type, transition,
+                    from_id, referrer, total, source.as_posix(),
+                ))
+                count += 1
         return count
 
     def _save_case(self) -> None:
-        # Публикуем готовую RAM-БД целиком. Сохранение ядра разбирает только Windows-пути.
+        # Готовим файл рядом с результатом, чтобы заменить его одним переименованием.
         destination = Path(self._db.GetDatabasePath())
         destination.parent.mkdir(parents=True, exist_ok=True)
         with TemporaryDirectory(dir=destination.parent, prefix='.firefox-history-') as temp:
             snapshot = Path(temp) / destination.name
             self._wr.CommitRecords()
             self._db.Exec('VACUUM INTO ?', (str(snapshot),))
+            snapshot.chmod(0o600)
             snapshot.replace(destination)
 
     async def Start(self) -> dict[str, str] | None:
@@ -113,18 +115,16 @@ class Parser(FirefoxBaseParser):
             self._wr.CreateDatabaseTables()
             profiles = 0
             total = 0
-            for _, directory in self.iter_profiles():
-                places = Path(directory) / 'places.sqlite'
-                if not places.is_file():
-                    continue
-                source = places.relative_to(self._storage)
-
+            for places, source, live in self._history_sources():
                 self._db.Exec('SAVEPOINT firefox_profile')
                 try:
-                    count = await self._write_profile(places, source)
+                    count = await self._write_profile(places, source, live)
                 except (OSError, sqlite3.Error) as error:
                     self._db.Exec('ROLLBACK TO firefox_profile')
-                    self._warn(f'{source.as_posix()} пропущен. Ошибка чтения базы: {error}')
+                    message = f'{source.as_posix()} пропущен. Ошибка чтения базы: {error}'
+                    self._warn(message)
+                    if live:
+                        print(message, file=sys.stderr)
                 else:
                     profiles += 1
                     total += count
@@ -146,6 +146,8 @@ class Parser(FirefoxBaseParser):
             await self._wr.CreateDatabaseIndexes(self._moduleName)
             self._save_case()
             self._info(f'Обработано профилей: {profiles}. Записано посещений: {total}.')
+            print(f'Посещений в результате: {total}')
+            print(f'База SQLite: {Path(self._db.GetDatabasePath()).resolve()}')
             return {self._moduleName: self._wr.GetDBName()}
         except (OSError, sqlite3.Error) as error:
             self._error(f'Не удалось сформировать базу результатов: {error}')

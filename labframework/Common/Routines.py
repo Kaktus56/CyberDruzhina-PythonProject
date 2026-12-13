@@ -4,14 +4,16 @@
 
 """
 
-import os,io,re,regipy,shutil,sys
+import os,io,re,shutil,sys
 import sqlite3
 from enum import IntEnum
-from construct import core
 from abc import ABCMeta, abstractmethod
-from typing import Any,AnyStr,List,Tuple,Dict,Optional
+from typing import Any,AnyStr,List,Tuple,Dict,Optional,TYPE_CHECKING
 from datetime import datetime,timedelta,tzinfo 
 from calendar import timegm
+
+if TYPE_CHECKING:
+    import regipy
 
 
 UNIX_EPOCH_AS_FILETIME:int = 116444736000000000  # January 1, 1970 as MS file time
@@ -71,7 +73,7 @@ class _AbstractRegistryFileHandler:
         self._tempFolder:str = tempFolder
         self._log:Any = log
                 
-        self._regHandle:regipy.registry.RegistryHive = None
+        self._regHandle: Optional['regipy.registry.RegistryHive'] = None
         self._regFileFullPath:str = None
         self._storageRegFileFullPath:str = None
         
@@ -89,7 +91,7 @@ class _AbstractRegistryFileHandler:
         self._storageRegFileFullPath = fullPath
     
     @abstractmethod
-    def GetRegistryHandle(self) -> Optional[regipy.registry.RegistryHive]:
+    def GetRegistryHandle(self) -> Optional['regipy.registry.RegistryHive']:
         pass
 
     def GetRegistryPath(self) -> AnyStr:
@@ -121,7 +123,7 @@ class RegistryFileHandler(_AbstractRegistryFileHandler):
     def __init__(self,tempFolder:str,log:Any):
         super().__init__(tempFolder,log)
              
-    def GetRegistryHandle(self) -> Optional[regipy.registry.RegistryHive]:
+    def GetRegistryHandle(self) -> Optional['regipy.registry.RegistryHive']:
         """
         Метод переопределяет абстрактный метод из родительского класса и реализует его следующим образом:
 
@@ -135,6 +137,9 @@ class RegistryFileHandler(_AbstractRegistryFileHandler):
             Optional[regipy.registry.RegistryHive]: хендл на улей реестра
         """        
         if self._storageRegFileFullPath is not None:
+            # Только модулям реестра Windows нужна библиотека regipy.
+            import regipy
+
             # Сделать копию во временный каталог
             normalizedPath:str = self._storageRegFileFullPath.replace('\\', os.sep).replace('/', os.sep)
             regFileName:str = os.path.basename(normalizedPath)

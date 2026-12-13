@@ -1,22 +1,17 @@
-# -*- coding: utf-8 -*-
-"""
-Точка входа
+"""Единая точка входа в labframework."""
 
-"""
+import asyncio
+import sys
 
-import sys,asyncio
 from Interfaces.Main import Interface
 
-#--------------------------------------------------------------------------------
-def main() -> None:
-    loop:'asyncio.windows_events.ProactorEventLoop' = asyncio.get_event_loop()
-    appEntryPoint:Interface = Interface()
-    # Обеспечиваем асинхронный цикл работы
-    try:
-        loop.run_until_complete(appEntryPoint.Run()) 
-        sys.exit(0)
-    except asyncio.exceptions.CancelledError:
-        sys.exit(-1)
 
-if __name__ == '__main__': 
-    main()               
+def main() -> int:
+    try:
+        return asyncio.run(Interface().Run())
+    except asyncio.CancelledError:
+        return 1
+
+
+if __name__ == '__main__':
+    sys.exit(main())

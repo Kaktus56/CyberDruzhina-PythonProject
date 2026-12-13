@@ -105,15 +105,21 @@ class Solver:
             return None
             
 
-    async def Start(self) -> None:
+    async def Start(self, only_module: Optional[str] = None) -> Optional[Dict]:
         """
         Метод определяет модули в каталоге Modules, для каждого подготавливает параметры в нужном виде и вызывает метод _ProcessTask
         """        
         modulesPath:str = os.path.join(self._cwd,'Modules')
         
         modules:list = self._fcr.ListDir(modulesPath)
+        if only_module is not None:
+            if only_module not in modules:
+                return None
+            modules = [only_module]
         for item in modules:
-            moduleFullPath = os.path.join(self._cwd,'Modules',item)
+            moduleFullPath = os.path.join(modulesPath, item)
+            if not os.path.isfile(os.path.join(moduleFullPath, 'Parser.py')):
+                continue
         
             # Параметры модуля   
             self._moduleParameters.update({'MODULENAME':item})
@@ -146,3 +152,6 @@ class Solver:
             moduleResult = await self._ProcessTask(moduleFullPath,'Parser.py')
             
             await self._redrawUIMethod(f'Завершена работа модуля: {moduleResult}',100)
+            if only_module is not None:
+                return moduleResult
+        return None

@@ -1,5 +1,6 @@
 """Проверки FirefoxHistory через Run.py на синтетических базах Places."""
 
+import json
 import shutil
 import sqlite3
 import subprocess
@@ -108,15 +109,13 @@ class FirefoxHistoryTest(unittest.TestCase):
         self.assertEqual(outputs, [])
         self.assertIn('WARNING', log)
 
-    def test_launcher_reads_exclusively_locked_wal(self):
-        for name in ('Common', 'Interfaces'):
-            shutil.copytree(FRAMEWORK / name, self.case / name, ignore=shutil.ignore_patterns('__pycache__'))
-        for name in ('Run.py', 'run_firefox_history.py'):
-            shutil.copyfile(FRAMEWORK / name, self.case / name)
+    def add_unrelated_module(self):
         unrelated = self.case / 'Modules' / 'Unrelated'
         unrelated.mkdir()
         (unrelated / 'Parser.py').write_text("raise AssertionError('unexpected module')")
 
+    def test_selected_history_reads_exclusively_locked_wal(self):
+        self.add_unrelated_module()
         with closing(sqlite3.connect(self.source / 'places.sqlite')) as writer:
             writer.execute('PRAGMA locking_mode=EXCLUSIVE')
             writer.execute('PRAGMA journal_mode=WAL')
@@ -127,10 +126,68 @@ class FirefoxHistoryTest(unittest.TestCase):
             writer.commit()
             writer.execute('INSERT INTO moz_historyvisits VALUES (2, 1, 1, 1700000000000050, 9)')
             proc = subprocess.run(
-                [sys.executable, str(self.case / 'run_firefox_history.py'), '--profile', str(self.source)],
+                [sys.executable, str(FRAMEWORK / 'Run.py'), '--profile', str(self.source)],
                 cwd=self.case, capture_output=True, timeout=15,
             )
             self.assertEqual(proc.returncode, 0, proc.stderr)
         output, = (self.case / 'Cases').glob('*/FirefoxHistory_history-*.sqlite')
         with closing(sqlite3.connect(output)) as db:
             self.assertEqual(db.execute('SELECT VisitId FROM Data').fetchall(), [(1,)])
+
+    def test_selected_history_without_site_packages(self):
+        self.add_unrelated_module()
+        with closing(sqlite3.connect(self.source / 'places.sqlite')) as db:
+            db.executescript(SCHEMA)
+        proc = subprocess.run(
+            [sys.executable, '-S', str(FRAMEWORK / 'Run.py'), '--module', 'FirefoxHistory',
+             '--source_folder', self.source.name, '--output_name', 'case.sqlite'],
+            cwd=self.case, capture_output=True, timeout=15,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        output, = (self.case / 'Cases').glob('*/FirefoxHistory_case.sqlite')
+        with closing(sqlite3.connect(output)) as db:
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM Data').fetchone(), (0,))
+
+    def test_default_module_uses_synthetic_profile_without_site_packages(self):
+        self.add_unrelated_module()
+        config = self.case / 'Settings.json'
+        settings = json.loads(config.read_text(encoding='utf-8'))
+        settings['DefaultModule'] = 'FirefoxHistory'
+        config.write_text(json.dumps(settings), encoding='utf-8')
+        profile = self.case / '.mozilla' / 'firefox' / 'test.default-esr'
+        profile.mkdir(parents=True)
+        with closing(sqlite3.connect(profile / 'places.sqlite')) as db:
+            db.executescript(SCHEMA)
+            db.execute("INSERT INTO moz_places VALUES (1, 'https://test.invalid/', 'Test', 1)")
+            db.execute('INSERT INTO moz_historyvisits VALUES (1, 0, 1, 1700000000000042, 1)')
+            db.commit()
+
+        # Ограничиваем поиск тестовым каталогом, не затрагивая профиль пользователя.
+        runner = """
+import os, runpy, sys
+from pathlib import Path
+from unittest.mock import patch
+sys.path.insert(0, str(Path(sys.argv[1]).parent))
+sys.argv = sys.argv[1:]
+os.environ.pop('XDG_CONFIG_HOME', None)
+with patch.object(Path, 'home', return_value=Path.cwd()):
+    runpy.run_path(sys.argv[0], run_name='__main__')
+"""
+        proc = subprocess.run(
+            [sys.executable, '-S', '-c', runner, str(FRAMEWORK / 'Run.py')],
+            cwd=self.case, capture_output=True, timeout=15,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        output, = (self.case / 'Cases').glob('*/FirefoxHistory_history-*.sqlite')
+        with closing(sqlite3.connect(output)) as db:
+            self.assertEqual(db.execute('SELECT Profile, VisitId FROM Data').fetchall(),
+                             [(profile.name, 1)])
+
+    def test_missing_profile_does_not_fall_back_to_local_history(self):
+        proc = subprocess.run(
+            [sys.executable, str(FRAMEWORK / 'Run.py'), '--profile', str(self.source)],
+            cwd=self.case, capture_output=True, timeout=15,
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn(b'places.sqlite', proc.stderr)
+        self.assertFalse(list((self.case / 'Cases').glob('*/*.sqlite')))

@@ -2,18 +2,19 @@
 """
 Общие утилиты для модулей Firefox (History / Cookies / Downloads / Bookmarks / Cache).
 
-Новый файл в Common/ — существующие файлы ядра не изменяются.
-Базовый класс внутреннего парсера FirefoxBaseParser: поиск профилей в Source/,
-безопасное копирование SQLite вместе с -wal/-shm во временный каталог,
-конвертация времени Firefox (PRTime) и запись в таблицу Data через OUTPUTWRITER.
-
-Внутренний парсер модуля наследует FirefoxBaseParser. Тонкая обёртка Parser
-в Modules/<Name>/Parser.py остаётся владельцем обвязки БД
-(SetFields / CreateDatabaseTables / ... / CloseOutput).
+Здесь собраны поиск профилей, создание временных снимков SQLite с учётом
+журналов, преобразование времени Firefox и общие методы FirefoxBaseParser.
+Конкретные модули задают схему выходной базы и реализуют метод Start().
 """
+import configparser
 import os
 import shutil
-from contextlib import contextmanager
+import sqlite3
+import sys
+import time
+from contextlib import closing, contextmanager
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any, Iterator, Optional, Tuple
 
 from Common.Routines import (
@@ -29,6 +30,133 @@ _PROFILE_MARKERS: Tuple[str, ...] = ('places.sqlite', 'cookies.sqlite', 'cache2'
 # Пояс для DateTime_Local по умолчанию (как в примерах каркаса).
 # TODO: согласовать с преподавателем — системный пояс Linux или фикс. +300.
 _DEFAULT_TZ = FixedOffset(300, 'Asia/Yekaterinburg')
+
+
+def profile_candidates(root: Path, marker: str) -> Iterator[Tuple[Path, int]]:
+    """Вернуть каталоги профилей с приоритетом настроек Firefox."""
+    settings = configparser.ConfigParser(interpolation=None)
+    try:
+        settings.read(root / 'profiles.ini', encoding='utf-8-sig')
+    except (configparser.Error, UnicodeError) as error:
+        print(f'Не удалось разобрать {root / "profiles.ini"}: {error}', file=sys.stderr)
+        settings.clear()
+
+    for name in settings.sections():
+        section = settings[name]
+        if name.startswith('Install'):
+            if path := section.get('Default'):
+                yield root / path, 2
+        elif name.startswith('Profile'):
+            if path := section.get('Path'):
+                yield root / path, int(section.get('Default') == '1')
+
+    for artifact in root.glob(f'*/{marker}'):
+        yield artifact.parent, 0
+
+
+def find_places(profile: Optional[Path]) -> Path:
+    """Выбрать places.sqlite по пути, настройкам Firefox и дате последней записи."""
+    if profile is not None:
+        places = profile.expanduser().resolve() / 'places.sqlite'
+        if places.is_file():
+            return places
+        raise FileNotFoundError(f'В выбранном профиле нет базы: {places}')
+
+    candidates = []
+    for directory, priority in local_profiles('places.sqlite'):
+        places = directory / 'places.sqlite'
+        if not places.is_file():
+            continue
+        modified = places.stat().st_mtime_ns
+        try:
+            modified = max(modified, places.with_name('places.sqlite-wal').stat().st_mtime_ns)
+        except FileNotFoundError:
+            pass
+        candidates.append((priority, modified, places))
+    if not candidates:
+        raise FileNotFoundError('Профиль Firefox с places.sqlite не найден. Укажите каталог через --profile.')
+    return max(candidates)[2]
+
+
+def local_profiles(marker: str) -> Iterator[Tuple[Path, int]]:
+    """Профили текущего пользователя Linux, включая ESR, Snap и Flatpak."""
+    home = Path.home()
+    config = Path(os.environ.get('XDG_CONFIG_HOME') or home / '.config')
+    roots = (
+        home / '.mozilla/firefox',
+        config / 'mozilla/firefox',
+        home / '.var/app/org.mozilla.firefox/.mozilla/firefox',
+        home / 'snap/firefox/common/.mozilla/firefox',
+    )
+    for root in roots:
+        for directory, priority in profile_candidates(root, marker):
+            yield directory.resolve(), priority
+
+
+def _file_state(files):
+    state = {}
+    for path in files:
+        try:
+            st = path.stat()
+        except FileNotFoundError:
+            continue
+        state[path] = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+    return state
+
+
+def _copy_stable_database(database: Path, directory: Path) -> None:
+    """Скопировать базу и журналы в один каталог, повторяя попытку при записи."""
+    files = [database, database.with_name(database.name + '-wal'),
+             database.with_name(database.name + '-journal')]
+    for attempt in range(3):
+        before = _file_state(files)
+        if database not in before:
+            raise FileNotFoundError(f'Нет базы {database}')
+        try:
+            for path in before:
+                shutil.copyfile(path, directory / path.name)
+        except FileNotFoundError:
+            pass  # Во время копирования журнал может исчезнуть.
+        else:
+            if _file_state(files) == before:
+                return
+        for path in files:
+            (directory / path.name).unlink(missing_ok=True)
+        if attempt < 2:
+            time.sleep(0.25)
+    raise OSError('База менялась при копировании. Закройте Firefox и повторите запуск.')
+
+
+@contextmanager
+def _sqlite_snapshot(database: Path, live: bool) -> Iterator[Path]:
+    """Читать снимок профиля или выгрузки. У выгрузки SQLite открывает только копию."""
+    with TemporaryDirectory(prefix='firefox-sqlite-') as name:
+        copy = Path(name) / database.name
+        if live:
+            try:
+                with closing(sqlite3.connect(f'{database.as_uri()}?mode=ro', uri=True, timeout=1)) as source:
+                    # Фиксируем транзакцию, чтобы новые записи не перезапускали backup.
+                    source.execute('BEGIN')
+                    source.execute('SELECT count(*) FROM sqlite_master').fetchone()
+                    with closing(sqlite3.connect(copy)) as target:
+                        source.backup(target, pages=256)
+            except sqlite3.OperationalError as error:
+                if (error.sqlite_errorcode & 255) not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                    raise
+                print('Профиль занят. Создаю временную копию базы и журналов.', flush=True)
+                _copy_stable_database(database, copy.parent)
+        else:
+            _copy_stable_database(database, copy.parent)
+        yield copy
+
+
+@contextmanager
+def open_firefox_sqlite(database: Path, *, live: bool) -> Iterator[sqlite3.Connection]:
+    """Дать парсеру доступ к снимку через потоковый курсор SQLite."""
+    with _sqlite_snapshot(database, live) as copy, closing(sqlite3.connect(copy)) as reader:
+        reader.execute('PRAGMA trusted_schema = OFF')
+        reader.execute('PRAGMA query_only = ON')
+        yield reader
 
 
 class FirefoxBaseParser:
@@ -82,49 +210,19 @@ class FirefoxBaseParser:
                 yield (name, p)
 
     # ------------------------------------------------------- SQLite-копия с WAL
-    def _copy_sqlite_to_temp(self, profilePath: str, fileName: str) -> Optional[str]:
-        """Копирует БД и её -wal/-shm (если есть) в Temp под уникальным именем."""
-        src = os.path.join(profilePath, fileName)
-        if not os.path.isfile(src):
-            return None
-        base = f'{self._moduleName}_{os.path.basename(profilePath)}_{fileName}'
-        base = base.replace(os.sep, '_')
-        dst = os.path.join(self._temp, base)
-        shutil.copyfile(src, dst)
-        for suffix in ('-wal', '-shm'):
-            s = src + suffix
-            if os.path.isfile(s):
-                shutil.copyfile(s, dst + suffix)
-        return dst
-
     @contextmanager
     def open_sqlite_copy(self, profilePath: str, fileName: str):
-        """
-        Контекстный менеджер: копия БД (+wal/shm) в Temp, read-only чтение, очистка.
-        WAL читается прозрачно, т.к. -wal/-shm скопированы рядом с копией.
-        Args:
-            profilePath (str): путь к папке профиля.
-            fileName (str): имя БД, например 'places.sqlite'.
-        Yields:
-            SQLiteDatabaseInterfaceReader или None, если файла нет.
-        """
-        dst = self._copy_sqlite_to_temp(profilePath, fileName)
-        reader = None
-        try:
-            if dst is not None:
-                reader = SQLiteDatabaseInterfaceReader(dst, self._log)
-                if not reader.IsConnected():
-                    reader = None
-            yield reader
-        finally:
-            if reader is not None:
+        """Открыть копию через интерфейс чтения каркаса для закладок и загрузок."""
+        database = Path(profilePath) / fileName
+        if not database.is_file():
+            yield None
+            return
+        with _sqlite_snapshot(database, live=False) as copy:
+            reader = SQLiteDatabaseInterfaceReader(str(copy), self._log)
+            try:
+                yield reader if reader.IsConnected() else None
+            finally:
                 reader.CloseConnection()
-            if dst is not None:
-                for p in (dst, dst + '-wal', dst + '-shm'):
-                    try:
-                        os.remove(p)
-                    except OSError:
-                        pass
 
     # -------------------------------------------------------------------- время
     @staticmethod
