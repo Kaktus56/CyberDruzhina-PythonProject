@@ -6,6 +6,7 @@
 
 import json
 import os
+import sqlite3
 import struct
 from typing import Any, Dict, List, Optional, Set, Tuple
 from urllib.parse import urlsplit
@@ -204,11 +205,17 @@ class _FirefoxBookmarksParser(FirefoxBaseParser):
             self._warn('Профили Firefox не найдены в STORAGE')
             return
 
+        if self._temp:
+            os.makedirs(self._temp, exist_ok=True)
+
         total = len(profiles)
         for idx, (profile_name, profile_path) in enumerate(profiles, start=1):
             seen_guids: Set[str] = set()
-            await self._parse_places_db(profile_name, profile_path, seen_guids)
-            await self._parse_bookmark_backups(profile_name, profile_path, seen_guids)
+            try:
+                await self._parse_places_db(profile_name, profile_path, seen_guids)
+                await self._parse_bookmark_backups(profile_name, profile_path, seen_guids)
+            except (OSError, sqlite3.Error, ValueError) as exc:
+                self._warn(f'Ошибка при обработке профиля {profile_name}: {exc}')
             await self._progress(
                 f'{self._moduleName}: обработан профиль {profile_name}',
                 int(idx * 100 / total),
@@ -222,146 +229,151 @@ class _FirefoxBookmarksParser(FirefoxBaseParser):
     ) -> None:
         """Разбор закладок, тегов, ключевых слов и удалённых закладок из places.sqlite."""
         db_src_path = os.path.join(profile_path, 'places.sqlite')
-        with self.open_sqlite_copy(profile_path, 'places.sqlite') as reader:
-            if reader is None:
-                self._info(f'Файл places.sqlite не найден в профиле {profile_name}')
-                return
+        try:
+            with self.open_sqlite_copy(profile_path, 'places.sqlite') as reader:
+                if reader is None:
+                    self._info(
+                        f'Файл places.sqlite не найден или не может быть открыт в профиле {profile_name}'
+                    )
+                    return
 
-            tables = self._get_table_names(reader)
-            if 'moz_bookmarks' not in tables:
-                self._warn(f'Таблица moz_bookmarks отсутствует в {db_src_path}')
-                return
+                tables = self._get_table_names(reader)
+                if 'moz_bookmarks' not in tables:
+                    self._warn(f'Таблица moz_bookmarks отсутствует в {db_src_path}')
+                    return
 
-            # 1. Загрузка всех узлов moz_bookmarks
-            bm_rows = reader.Fetch(
-                'SELECT id, type, fk, parent, position, title, '
-                'dateAdded, lastModified, guid '
-                'FROM moz_bookmarks ORDER BY parent ASC, position ASC, id ASC;'
-            )
-            nodes: Dict[int, dict] = {}
-            tags_root_id: Optional[int] = None
+                # 1. Загрузка всех узлов moz_bookmarks
+                bm_rows = reader.Fetch(
+                    'SELECT id, type, fk, parent, position, title, '
+                    'dateAdded, lastModified, guid '
+                    'FROM moz_bookmarks ORDER BY parent ASC, position ASC, id ASC;'
+                )
+                nodes: Dict[int, dict] = {}
+                tags_root_id: Optional[int] = None
 
-            for row in bm_rows:
-                bm_id, bm_type, fk, parent, pos, title, date_added, last_mod, guid = row
-                node = {
-                    'id': bm_id,
-                    'type': bm_type,
-                    'fk': fk,
-                    'parent': parent,
-                    'position': pos,
-                    'title': title or '',
-                    'dateAdded': date_added,
-                    'lastModified': last_mod,
-                    'guid': guid or '',
-                }
-                nodes[bm_id] = node
-                if guid == _TAGS_ROOT_GUID:
-                    tags_root_id = bm_id
+                for row in bm_rows:
+                    bm_id, bm_type, fk, parent, pos, title, date_added, last_mod, guid = row
+                    node = {
+                        'id': bm_id,
+                        'type': bm_type,
+                        'fk': fk,
+                        'parent': parent,
+                        'position': pos,
+                        'title': title or '',
+                        'dateAdded': date_added,
+                        'lastModified': last_mod,
+                        'guid': guid or '',
+                    }
+                    nodes[bm_id] = node
+                    if guid == _TAGS_ROOT_GUID:
+                        tags_root_id = bm_id
 
-            # 2. Сбор тегов: в Firefox теги хранятся как подпапки внутри tags________
-            tag_node_ids: Set[int] = set()
-            tags_by_fk: Dict[int, List[str]] = {}
-            if tags_root_id is not None:
-                tag_node_ids.add(tags_root_id)
-                tag_folders: Dict[int, str] = {}
+                # 2. Сбор тегов: в Firefox теги хранятся как подпапки внутри tags________
+                tag_node_ids: Set[int] = set()
+                tags_by_fk: Dict[int, List[str]] = {}
+                if tags_root_id is not None:
+                    tag_node_ids.add(tags_root_id)
+                    tag_folders: Dict[int, str] = {}
+                    for nid, node in nodes.items():
+                        if node['parent'] == tags_root_id and node['type'] == 2:
+                            tag_node_ids.add(nid)
+                            tag_folders[nid] = (node['title'] or '').strip()
+
+                    for nid, node in nodes.items():
+                        if node['parent'] in tag_folders:
+                            tag_node_ids.add(nid)
+                            fk = node['fk']
+                            tname = tag_folders[node['parent']]
+                            if fk is not None and tname:
+                                tags_by_fk.setdefault(fk, [])
+                                if tname not in tags_by_fk[fk]:
+                                    tags_by_fk[fk].append(tname)
+
+                # 3. Загрузка moz_places (URL, page title, visit_count)
+                places_by_id: Dict[int, Tuple[str, str, int]] = {}
+                if 'moz_places' in tables:
+                    for p_id, url, p_title, visit_cnt in reader.Fetch(
+                        'SELECT id, url, title, visit_count FROM moz_places;'
+                    ):
+                        places_by_id[p_id] = (url or '', p_title or '', int(visit_cnt or 0))
+
+                # 4. Загрузка ключевых слов из moz_keywords (если таблица существует)
+                keywords_by_fk: Dict[int, List[str]] = {}
+                if 'moz_keywords' in tables:
+                    for place_id, kw in reader.Fetch(
+                        'SELECT place_id, keyword FROM moz_keywords;'
+                    ):
+                        if place_id is not None and kw:
+                            keywords_by_fk.setdefault(place_id, [])
+                            if kw not in keywords_by_fk[place_id]:
+                                keywords_by_fk[place_id].append(kw)
+
+                # 5. Запись актуальных закладок, папок и разделителей
                 for nid, node in nodes.items():
-                    if node['parent'] == tags_root_id and node['type'] == 2:
-                        tag_node_ids.add(nid)
-                        tag_folders[nid] = (node['title'] or '').strip()
+                    guid = node['guid']
+                    if nid in tag_node_ids or guid == 'root________':
+                        continue
 
-                for nid, node in nodes.items():
-                    if node['parent'] in tag_folders:
-                        tag_node_ids.add(nid)
-                        fk = node['fk']
-                        tname = tag_folders[node['parent']]
-                        if fk is not None and tname:
-                            tags_by_fk.setdefault(fk, [])
-                            if tname not in tags_by_fk[fk]:
-                                tags_by_fk[fk].append(tname)
+                    if guid:
+                        seen_guids.add(guid)
 
-            # 3. Загрузка moz_places (URL, page title, visit_count)
-            places_by_id: Dict[int, Tuple[str, str, int]] = {}
-            if 'moz_places' in tables:
-                for p_id, url, p_title, visit_cnt in reader.Fetch(
-                    'SELECT id, url, title, visit_count FROM moz_places;'
-                ):
-                    places_by_id[p_id] = (url or '', p_title or '', int(visit_cnt or 0))
+                    bm_type = node['type']
+                    item_type = _BOOKMARK_TYPES.get(bm_type, f'Type_{bm_type}')
 
-            # 4. Загрузка ключевых слов из moz_keywords (если таблица существует)
-            keywords_by_fk: Dict[int, List[str]] = {}
-            if 'moz_keywords' in tables:
-                for place_id, kw in reader.Fetch(
-                    'SELECT place_id, keyword FROM moz_keywords;'
-                ):
-                    if place_id is not None and kw:
-                        keywords_by_fk.setdefault(place_id, [])
-                        if kw not in keywords_by_fk[place_id]:
-                            keywords_by_fk[place_id].append(kw)
+                    if guid in _ROOT_TITLES:
+                        folder_path = ''
+                        title = _ROOT_TITLES[guid]
+                    else:
+                        folder_path = self._build_folder_path(node['parent'], nodes)
+                        title = node['title']
 
-            # 5. Запись актуальных закладок, папок и разделителей
-            for nid, node in nodes.items():
-                guid = node['guid']
-                if nid in tag_node_ids or guid == 'root________':
-                    continue
+                    url = ''
+                    visit_count = 0
+                    fk = node['fk']
+                    if fk is not None and fk in places_by_id:
+                        url, page_title, visit_count = places_by_id[fk]
+                        if not title and bm_type == 1:
+                            title = page_title
 
-                if guid:
-                    seen_guids.add(guid)
-
-                bm_type = node['type']
-                item_type = _BOOKMARK_TYPES.get(bm_type, f'Type_{bm_type}')
-
-                # Корневые контейнеры (Меню, Панель, Другие, Мобильные)
-                if guid in _ROOT_TITLES:
-                    folder_path = ''
-                    title = _ROOT_TITLES[guid]
-                else:
-                    folder_path = self._build_folder_path(node['parent'], nodes)
-                    title = node['title']
-
-                url = ''
-                visit_count = 0
-                fk = node['fk']
-                if fk is not None and fk in places_by_id:
-                    url, page_title, visit_count = places_by_id[fk]
-                    if not title and bm_type == 1:
-                        title = page_title
-
-                self._fill_timestamps(node['dateAdded'], node['lastModified'])
-                self._record['ProfileName'] = profile_name
-                self._record['ItemType'] = item_type
-                self._record['FolderPath'] = folder_path
-                self._record['Title'] = title
-                self._record['URL'] = url
-                self._record['Domain'] = self._extract_domain(url)
-                self._record['Tags'] = ', '.join(tags_by_fk.get(fk, [])) if fk else ''
-                self._record['Keyword'] = ', '.join(keywords_by_fk.get(fk, [])) if fk else ''
-                self._record['VisitCount'] = visit_count
-                self._record['GUID'] = guid
-                self._record['Status'] = 'Active'
-                self._record['DataSource'] = db_src_path
-                await self._emit()
-
-            # 6. Запись удалённых закладок из moz_bookmarks_deleted (при наличии)
-            if 'moz_bookmarks_deleted' in tables:
-                for del_guid, date_removed in reader.Fetch(
-                    'SELECT guid, dateRemoved FROM moz_bookmarks_deleted;'
-                ):
-                    if del_guid:
-                        seen_guids.add(del_guid)
-                    self._fill_timestamps(date_removed, None)
+                    self._fill_timestamps(node['dateAdded'], node['lastModified'])
                     self._record['ProfileName'] = profile_name
-                    self._record['ItemType'] = 'Deleted'
-                    self._record['FolderPath'] = ''
-                    self._record['Title'] = ''
-                    self._record['URL'] = ''
-                    self._record['Domain'] = ''
-                    self._record['Tags'] = ''
-                    self._record['Keyword'] = ''
-                    self._record['VisitCount'] = 0
-                    self._record['GUID'] = del_guid or ''
-                    self._record['Status'] = 'Deleted'
+                    self._record['ItemType'] = item_type
+                    self._record['FolderPath'] = folder_path
+                    self._record['Title'] = title
+                    self._record['URL'] = url
+                    self._record['Domain'] = self._extract_domain(url)
+                    self._record['Tags'] = ', '.join(tags_by_fk.get(fk, [])) if fk else ''
+                    self._record['Keyword'] = ', '.join(keywords_by_fk.get(fk, [])) if fk else ''
+                    self._record['VisitCount'] = visit_count
+                    self._record['GUID'] = guid
+                    self._record['Status'] = 'Active'
                     self._record['DataSource'] = db_src_path
                     await self._emit()
+
+                # 6. Запись удалённых закладок из moz_bookmarks_deleted (при наличии)
+                if 'moz_bookmarks_deleted' in tables:
+                    for del_guid, date_removed in reader.Fetch(
+                        'SELECT guid, dateRemoved FROM moz_bookmarks_deleted;'
+                    ):
+                        if del_guid:
+                            seen_guids.add(del_guid)
+                        self._fill_timestamps(date_removed, None)
+                        self._record['ProfileName'] = profile_name
+                        self._record['ItemType'] = 'Deleted'
+                        self._record['FolderPath'] = ''
+                        self._record['Title'] = ''
+                        self._record['URL'] = ''
+                        self._record['Domain'] = ''
+                        self._record['Tags'] = ''
+                        self._record['Keyword'] = ''
+                        self._record['VisitCount'] = 0
+                        self._record['GUID'] = del_guid or ''
+                        self._record['Status'] = 'Deleted'
+                        self._record['DataSource'] = db_src_path
+                        await self._emit()
+        except (OSError, sqlite3.Error) as exc:
+            self._warn(f'Не удалось прочитать {db_src_path} (профиль {profile_name}): {exc}')
+            self._reset_record()
 
     async def _parse_bookmark_backups(
         self,

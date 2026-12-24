@@ -1,10 +1,10 @@
 # -*- coding: utf-8 -*-
 import asyncio
 import json
-import os
 import sqlite3
 import struct
 import sys
+import types
 from pathlib import Path
 
 import pytest
@@ -13,8 +13,6 @@ import pytest
 LAB_DIR = Path(__file__).resolve().parents[1]
 if str(LAB_DIR) not in sys.path:
     sys.path.insert(0, str(LAB_DIR))
-
-import types
 
 for _pkg, _attrs in (
     ('regipy', {'registry': types.SimpleNamespace(RegistryHive=object)}),
@@ -27,7 +25,11 @@ for _pkg, _attrs in (
 
 from Common.Routines import FileContentReader, SQLiteDatabaseInterface
 from Interfaces.OutputInterface import SQLiteDBOutputWriter
-from Modules.FirefoxBookmarks.Parser import Parser, _decompress_mozlz4
+from Modules.FirefoxBookmarks.Parser import (
+    Parser,
+    _FirefoxBookmarksParser,
+    _decompress_mozlz4,
+)
 
 
 class _DummyLog:
@@ -97,7 +99,6 @@ def _create_sample_profile(profile_dir: Path) -> None:
         """
     )
 
-    # 1700000000000000 мкс = 2023-11-14 22:13:20 UTC
     ts_added = 1700000000000000
     ts_mod = 1700000100000000
     ts_del = 1700000200000000
@@ -119,7 +120,6 @@ def _create_sample_profile(profile_dir: Path) -> None:
         (5, 2, None, 3, 0, 'Work', ts_added, ts_mod, 'workfolder01'),
         (6, 1, 10, 5, 0, 'GitHub Python', ts_added, ts_mod, 'bmitem000001'),
         (7, 3, None, 5, 1, '', ts_added, ts_mod, 'sepitem00001'),
-        # Тег 'dev' для place_id=10 внутри корня tags________
         (8, 2, None, 4, 0, 'dev', ts_added, ts_mod, 'tagfolder001'),
         (9, 1, 10, 8, 0, None, ts_added, ts_mod, 'taglink00001'),
     ]
@@ -135,7 +135,6 @@ def _create_sample_profile(profile_dir: Path) -> None:
     conn.commit()
     conn.close()
 
-    # Резервная копия jsonlz4 с одной дополнительной (ранее удалённой) закладкой
     backups_dir = profile_dir / 'bookmarkbackups'
     backups_dir.mkdir(exist_ok=True)
     backup_tree = {
@@ -227,7 +226,6 @@ def test_firefox_bookmarks_parser_end_to_end(tmp_path: Path):
     assert 'FolderPath' in headers
     assert 'Tags' in headers
 
-    # Узлы из tags________ и root________ не должны попадать в Data отдельными строками
     guids = {r['GUID'] for r in rows}
     assert 'taglink00001' not in guids
     assert 'root________' not in guids
@@ -252,3 +250,102 @@ def test_firefox_bookmarks_parser_end_to_end(tmp_path: Path):
     assert backup_bm['FolderPath'] == 'Меню закладок'
     assert backup_bm['Domain'] == 'docs.python.org'
     assert backup_bm['Keyword'] == 'pydocs'
+
+
+def test_firefox_bookmarks_skips_corrupted_and_locked_profiles(tmp_path: Path, monkeypatch):
+    storage_dir = tmp_path / 'Source'
+
+    # 1. Профиль с повреждённым places.sqlite, но живым backup jsonlz4
+    bad_profile = storage_dir / '01_corrupted.default'
+    bad_profile.mkdir(parents=True)
+    (bad_profile / 'places.sqlite').write_bytes(b'not a valid sqlite database!')
+    backups_dir = bad_profile / 'bookmarkbackups'
+    backups_dir.mkdir()
+    backup_tree = {
+        'guid': 'root________',
+        'typeCode': 2,
+        'title': '',
+        'children': [
+            {
+                'guid': 'menu________',
+                'typeCode': 2,
+                'title': 'menu',
+                'children': [
+                    {
+                        'guid': 'recovered001',
+                        'typeCode': 1,
+                        'title': 'Recovered Bookmark',
+                        'uri': 'https://example.org/',
+                        'dateAdded': 1700000000000000,
+                        'lastModified': 1700000100000000,
+                    }
+                ],
+            }
+        ],
+    }
+    (backups_dir / 'bookmarks-2026-12-06.jsonlz4').write_bytes(
+        _pack_mozlz4_literals(json.dumps(backup_tree).encode('utf-8'))
+    )
+
+    # 2. Профиль, где база активно меняется (open_sqlite_copy бросает OSError)
+    locked_profile = storage_dir / '02_locked.default'
+    locked_profile.mkdir(parents=True)
+    (locked_profile / 'places.sqlite').write_bytes(b'stub')
+
+    # 3. Полностью валидный профиль
+    good_profile = storage_dir / '03_good.default'
+    _create_sample_profile(good_profile)
+
+    orig_open = _FirefoxBookmarksParser.open_sqlite_copy
+
+    def _patched_open(self, profilePath: str, fileName: str):
+        if '02_locked.default' in profilePath:
+            raise OSError('База менялась при копировании. Закройте Firefox и повторите запуск.')
+        return orig_open(self, profilePath, fileName)
+
+    monkeypatch.setattr(_FirefoxBookmarksParser, 'open_sqlite_copy', _patched_open)
+
+    temp_dir = tmp_path / 'Temp'
+    temp_dir.mkdir()
+    case_dir = tmp_path / 'Cases'
+    out_db_path = case_dir / 'test_case' / 'FirefoxBookmarks_resilient.sqlite'
+
+    log = _DummyLog()
+    db_conn = SQLiteDatabaseInterface(
+        str(out_db_path), log, 'FirefoxBookmarks', True
+    )
+    wr = SQLiteDBOutputWriter(
+        {
+            'DBNAME': 'FirefoxBookmarks_resilient.sqlite',
+            'CASENAME': 'test_case',
+            'CASEFOLDER': str(case_dir),
+            'MODULENAME': 'FirefoxBookmarks',
+        }
+    )
+    wr.SetDBConnection(db_conn)
+
+    params = {
+        'STORAGE': str(storage_dir),
+        'TEMP': str(temp_dir),
+        'LOG': log,
+        'CASEFOLDER': str(case_dir),
+        'CASENAME': 'test_case',
+        'MODULENAME': 'FirefoxBookmarks',
+        'FILECONTENTREADER': FileContentReader(),
+        'DBCONNECTION': db_conn,
+        'OUTPUTWRITER': wr,
+        'UIREDRAW': None,
+    }
+
+    result = asyncio.run(Parser(params).Start())
+    assert result == {'FirefoxBookmarks': 'FirefoxBookmarks_resilient.sqlite'}
+    assert out_db_path.is_file()
+
+    conn = sqlite3.connect(out_db_path)
+    conn.row_factory = sqlite3.Row
+    rows = [dict(r) for r in conn.execute("SELECT GUID, ProfileName, Status FROM Data;").fetchall()]
+    conn.close()
+
+    guids = {(r['ProfileName'], r['GUID']) for r in rows}
+    assert ('01_corrupted.default', 'recovered001') in guids
+    assert ('03_good.default', 'bmitem000001') in guids
