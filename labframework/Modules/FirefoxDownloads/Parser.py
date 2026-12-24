@@ -6,6 +6,7 @@
 import json
 import os
 import re
+import shutil
 import sqlite3
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import unquote, urlparse
@@ -310,11 +311,18 @@ class _FirefoxDownloadsParser(FirefoxBaseParser):
 
                         await self._emit()
 
-        except sqlite3.DatabaseError as exc:
-            self._warn(f'Ошибка чтения SQLite {places_path}: {exc}')
+        except (OSError, shutil.Error, sqlite3.Error) as exc:
+            self._warn(f'Ошибка при обработке БД {places_path}: {exc}')
+        finally:
+            self._reset_record()
 
     async def Start(self) -> None:
-        profiles = list(self.iter_profiles())
+        try:
+            profiles = list(self.iter_profiles())
+        except OSError as exc:
+            self._warn(f'Ошибка при поиске профилей в {self._storage}: {exc}')
+            return
+
         if not profiles:
             self._info(f'Профили Firefox не найдены в {self._storage}')
             return

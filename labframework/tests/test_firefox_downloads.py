@@ -4,6 +4,7 @@
 """
 
 import asyncio
+import hashlib
 import json
 import os
 import shutil
@@ -11,12 +12,14 @@ import sqlite3
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 # Добавляем корень labframework в sys.path при запуске из любой директории
 _LAB_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
 if _LAB_ROOT not in sys.path:
     sys.path.insert(0, _LAB_ROOT)
 
+import Common.FirefoxRoutines as ff_routines
 from Common.Routines import FileContentReader, SQLiteDatabaseInterface
 from Interfaces.OutputInterface import SQLiteDBOutputWriter
 from Modules.FirefoxDownloads.Parser import Parser, _FirefoxDownloadsParser
@@ -38,14 +41,10 @@ class _DummyLog:
         self.messages.append(('ERROR', source, msg))
 
 
-def _create_places_db(db_path: str, *, with_wal: bool = False) -> None:
-    """Создаёт минимальную синтетическую places.sqlite со всеми сценариями загрузок."""
+def _create_empty_places_db(db_path: str) -> None:
+    """Создаёт корректную схему places.sqlite без единой загрузки."""
     conn = sqlite3.connect(db_path)
-    if with_wal:
-        conn.execute('PRAGMA journal_mode=WAL;')
-    cur = conn.cursor()
-
-    cur.executescript(
+    conn.executescript(
         """
         CREATE TABLE moz_places (
             id INTEGER PRIMARY KEY,
@@ -83,6 +82,17 @@ def _create_places_db(db_path: str, *, with_wal: bool = False) -> None:
         );
         """
     )
+    conn.commit()
+    conn.close()
+
+
+def _create_places_db(db_path: str, *, with_wal: bool = False) -> None:
+    """Создаёт минимальную синтетическую places.sqlite со всеми сценариями загрузок."""
+    _create_empty_places_db(db_path)
+    conn = sqlite3.connect(db_path)
+    if with_wal:
+        conn.execute('PRAGMA journal_mode=WAL;')
+    cur = conn.cursor()
 
     cur.execute("INSERT INTO moz_anno_attributes (id, name) VALUES (1, 'downloads/destinationFileURI');")
     cur.execute("INSERT INTO moz_anno_attributes (id, name) VALUES (2, 'downloads/metaData');")
@@ -143,12 +153,15 @@ def _create_places_db(db_path: str, *, with_wal: bool = False) -> None:
     )
 
     conn.commit()
-    if with_wal:
-        # Оставляем открытую транзакцию или не сбрасываем checkpoint до закрытия,
-        # но для простоты просто закрываем (в тесте проверим, что БД читается)
-        conn.close()
-    else:
-        conn.close()
+    conn.close()
+
+
+def _sha256_file(path: str) -> str:
+    h = hashlib.sha256()
+    with open(path, 'rb') as f:
+        for chunk in iter(lambda: f.read(65536), b''):
+            h.update(chunk)
+    return h.hexdigest()
 
 
 class TestFirefoxDownloadsNormalization(unittest.TestCase):
@@ -299,6 +312,93 @@ class TestFirefoxDownloadsIntegration(unittest.TestCase):
         third = rows[2]
         self.assertEqual(third[6], 'Unknown (History visit only)')
         self.assertEqual(third[9], 'moz_historyvisits')
+
+    def test_copy_error_on_changing_db_continues_other_profiles(self):
+        p_locked = os.path.join(self.source_dir, 'profile_a_locked')
+        p_valid = os.path.join(self.source_dir, 'profile_b_valid')
+        os.makedirs(p_locked)
+        os.makedirs(p_valid)
+        _create_places_db(os.path.join(p_locked, 'places.sqlite'))
+        _create_places_db(os.path.join(p_valid, 'places.sqlite'))
+
+        orig_copy = ff_routines._copy_stable_database
+
+        def flaky_copy(database, directory):
+            if database.parent.name == 'profile_a_locked':
+                raise OSError('База менялась при копировании. Закройте Firefox и повторите запуск.')
+            return orig_copy(database, directory)
+
+        with patch('Common.FirefoxRoutines._copy_stable_database', side_effect=flaky_copy):
+            out_db = self._run_parser(self.source_dir)
+
+        self.assertTrue(os.path.isfile(out_db))
+        conn = sqlite3.connect(out_db)
+        rows = conn.execute('SELECT Profile, FileName FROM Data ORDER BY ID ASC;').fetchall()
+        conn.close()
+
+        self.assertEqual(len(rows), 3)
+        self.assertTrue(all(r[0] == 'profile_b_valid' for r in rows))
+        self.assertTrue(any(level == 'WARN' for level, _, _ in self.log.messages))
+
+    def test_corrupted_db_in_one_profile_continues_other_profiles(self):
+        p_corrupt = os.path.join(self.source_dir, 'profile_a_corrupt')
+        p_valid = os.path.join(self.source_dir, 'profile_b_valid')
+        os.makedirs(p_corrupt)
+        os.makedirs(p_valid)
+        with open(os.path.join(p_corrupt, 'places.sqlite'), 'wb') as f:
+            f.write(b'not a valid sqlite database')
+        _create_places_db(os.path.join(p_valid, 'places.sqlite'))
+
+        out_db = self._run_parser(self.source_dir)
+        self.assertTrue(os.path.isfile(out_db))
+
+        conn = sqlite3.connect(out_db)
+        rows = conn.execute('SELECT Profile FROM Data ORDER BY ID ASC;').fetchall()
+        conn.close()
+
+        self.assertEqual(len(rows), 3)
+        self.assertTrue(all(r[0] == 'profile_b_valid' for r in rows))
+        self.assertTrue(any(level == 'WARN' for level, _, _ in self.log.messages))
+
+    def test_missing_places_and_empty_places_do_not_fail(self):
+        p_cookies_only = os.path.join(self.source_dir, 'profile_a_cookies_only')
+        p_empty = os.path.join(self.source_dir, 'profile_b_empty')
+        p_valid = os.path.join(self.source_dir, 'profile_c_valid')
+        os.makedirs(p_cookies_only)
+        os.makedirs(p_empty)
+        os.makedirs(p_valid)
+
+        with open(os.path.join(p_cookies_only, 'cookies.sqlite'), 'wb') as f:
+            f.write(b'')
+        _create_empty_places_db(os.path.join(p_empty, 'places.sqlite'))
+        _create_places_db(os.path.join(p_valid, 'places.sqlite'))
+
+        out_db = self._run_parser(self.source_dir)
+        self.assertTrue(os.path.isfile(out_db))
+
+        conn = sqlite3.connect(out_db)
+        rows = conn.execute('SELECT Profile FROM Data ORDER BY ID ASC;').fetchall()
+        conn.close()
+
+        self.assertEqual(len(rows), 3)
+        self.assertTrue(all(r[0] == 'profile_c_valid' for r in rows))
+
+    def test_source_files_unchanged_after_processing(self):
+        p_imm = os.path.join(self.source_dir, 'profile_immutable')
+        os.makedirs(p_imm)
+        places_file = os.path.join(p_imm, 'places.sqlite')
+        _create_places_db(places_file, with_wal=True)
+
+        before_files = sorted(os.listdir(p_imm))
+        before_hashes = {name: _sha256_file(os.path.join(p_imm, name)) for name in before_files}
+
+        self._run_parser(self.source_dir)
+
+        after_files = sorted(os.listdir(p_imm))
+        after_hashes = {name: _sha256_file(os.path.join(p_imm, name)) for name in after_files}
+
+        self.assertEqual(before_files, after_files)
+        self.assertEqual(before_hashes, after_hashes)
 
     def test_real_fixture_profile_if_present(self):
         fixtures_dir = os.path.join(_LAB_ROOT, 'tests', 'fixtures')
